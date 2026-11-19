@@ -393,6 +393,7 @@ struct JSRuntime {
     BOOL in_prepare_stack_trace : 8;
 
     struct JSStackFrame *current_stack_frame;
+    struct JSInlineFrame *spare_inline_frames;
 
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
@@ -475,10 +476,36 @@ typedef struct JSStackFrame {
                         instruction after the call */
     int arg_count;
     int js_mode; /* not supported for C functions */
+    BOOL is_inline; /* embedded in a JSInlineFrame */
     /* only used in generators. Current stack pointer value. NULL if
        the function is running. */
     JSValue *cur_sp;
 } JSStackFrame;
+
+/* A bytecode function called from bytecode runs in the caller's
+   JS_CallInternal() activation rather than a native one of its own, so
+   that the depth of JS calls is bounded by memory, not by the native
+   stack. This holds the caller's interpreter state while it waits. */
+typedef struct JSInlineFrame {
+    struct JSInlineFrame *caller;
+    size_t capacity;
+    int depth;
+    BOOL is_method_call;
+    BOOL is_tail_call;
+    int call_argc;
+    JSContext *caller_ctx;
+    JSValueConst this_obj;
+    JSValueConst new_target;
+    int argc;
+    JSValue *argv;
+    JSStackFrame *sf;
+    JSValue *sp;
+    JSValue *local_buf;
+    JSStackFrame callee_frame;
+    JSValue callee_buf[];
+} JSInlineFrame;
+
+#define JS_MAX_INLINE_CALL_DEPTH 10000
 
 typedef enum {
     JS_GC_OBJ_TYPE_JS_OBJECT,
@@ -2518,6 +2545,12 @@ void JS_FreeRuntime(JSRuntime *rt)
     int i;
 
     JS_FreeValueRT(rt, rt->current_exception);
+
+    while (rt->spare_inline_frames != NULL) {
+        JSInlineFrame *f = rt->spare_inline_frames;
+        rt->spare_inline_frames = f->caller;
+        js_free_rt(rt, f);
+    }
 
     list_for_each_safe(el, el1, &rt->job_list) {
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
@@ -18264,6 +18297,12 @@ typedef enum {
 #endif
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
+static inline BOOL js_is_inline_callable(JSValueConst func_obj)
+{
+    return JS_VALUE_GET_TAG(func_obj) == JS_TAG_OBJECT &&
+        JS_VALUE_GET_OBJ(func_obj)->class_id == JS_CLASS_BYTECODE_FUNCTION;
+}
+
 static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                                JSValueConst this_obj, JSValueConst new_target,
                                int argc, JSValue *argv, int flags)
@@ -18359,13 +18398,16 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     if (js_check_stack_overflow(rt, alloca_size))
         return JS_ThrowStackOverflow(caller_ctx);
 
+    local_buf = alloca(alloca_size);
+    sf->is_inline = FALSE;
+
+ enter_frame:
     sf->js_mode = b->js_mode;
     arg_buf = argv;
     sf->arg_count = argc;
     sf->cur_func = JS_VALUE_UNCONST(func_obj);
     var_refs = p->u.func.var_refs;
 
-    local_buf = alloca(alloca_size);
     if (unlikely(arg_allocated_size)) {
         int n = min_int(argc, b->arg_count);
         arg_buf = local_buf;
@@ -18701,6 +18743,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             has_call_argc:
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+                if (js_is_inline_callable(call_argv[-1]))
+                    goto call_inline;
                 ret_val = JS_CallInternal(ctx, call_argv[-1], JS_UNDEFINED,
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -18737,6 +18781,8 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 pc += 2;
                 call_argv = sp - call_argc;
                 sf->cur_pc = pc;
+                if (js_is_inline_callable(call_argv[-1]))
+                    goto call_inline;
                 ret_val = JS_CallInternal(ctx, call_argv[-1], call_argv[-2],
                                           JS_UNDEFINED, call_argc, call_argv, 0);
                 if (unlikely(JS_IsException(ret_val)))
@@ -18749,6 +18795,61 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                 *sp++ = ret_val;
             }
             BREAK;
+        call_inline:
+            {
+                JSObject *callee = JS_VALUE_GET_OBJ(call_argv[-1]);
+                JSFunctionBytecode *callee_b = callee->u.func.function_bytecode;
+                BOOL is_method_call = (opcode == OP_call_method || opcode == OP_tail_call_method);
+                int depth = sf->is_inline ? container_of(sf, JSInlineFrame, callee_frame)->depth + 1 : 1;
+                JSInlineFrame *f;
+
+                if (unlikely(depth > JS_MAX_INLINE_CALL_DEPTH)) {
+                    JS_ThrowStackOverflow(ctx);
+                    goto exception;
+                }
+                if (js_poll_interrupts(ctx))
+                    goto exception;
+
+                arg_allocated_size = (call_argc < callee_b->arg_count) ? callee_b->arg_count : 0;
+                alloca_size = sizeof(JSValue) * (arg_allocated_size + callee_b->var_count +
+                                                 callee_b->stack_size) +
+                    sizeof(JSVarRef *) * callee_b->var_ref_count;
+                f = rt->spare_inline_frames;
+                if (f != NULL && f->capacity >= alloca_size) {
+                    rt->spare_inline_frames = f->caller;
+                } else {
+                    f = js_malloc(ctx, sizeof(JSInlineFrame) + alloca_size);
+                    if (unlikely(!f))
+                        goto exception;
+                    f->capacity = alloca_size;
+                }
+
+                f->depth = depth;
+                f->is_method_call = is_method_call;
+                f->is_tail_call = (opcode == OP_tail_call || opcode == OP_tail_call_method);
+                f->call_argc = call_argc;
+                f->caller_ctx = caller_ctx;
+                f->this_obj = this_obj;
+                f->new_target = new_target;
+                f->argc = argc;
+                f->argv = argv;
+                f->sf = sf;
+                f->sp = sp;
+                f->local_buf = local_buf;
+
+                caller_ctx = ctx;
+                func_obj = call_argv[-1];
+                this_obj = is_method_call ? call_argv[-2] : JS_UNDEFINED;
+                new_target = JS_UNDEFINED;
+                argc = call_argc;
+                argv = call_argv;
+                p = callee;
+                b = callee_b;
+                sf = &f->callee_frame;
+                sf->is_inline = TRUE;
+                local_buf = f->callee_buf;
+                goto enter_frame;
+            }
         CASE(OP_array_from):
             call_argc = get_u16(pc);
             pc += 2;
@@ -21221,6 +21322,42 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         }
     }
     rt->current_stack_frame = sf->prev_frame;
+    if (sf->is_inline) {
+        JSInlineFrame *f = container_of(sf, JSInlineFrame, callee_frame);
+        int call_extra = f->is_method_call ? 2 : 1;
+        int call_argc = f->call_argc;
+        BOOL is_tail_call = f->is_tail_call;
+
+        caller_ctx = f->caller_ctx;
+        this_obj = f->this_obj;
+        new_target = f->new_target;
+        argc = f->argc;
+        argv = f->argv;
+        sf = f->sf;
+        sp = f->sp;
+        local_buf = f->local_buf;
+        func_obj = sf->cur_func;
+        p = JS_VALUE_GET_OBJ(func_obj);
+        b = p->u.func.function_bytecode;
+        ctx = b->realm;
+        pc = sf->cur_pc;
+        arg_buf = sf->arg_buf;
+        var_buf = sf->var_buf;
+        stack_buf = var_buf + b->var_count;
+        var_refs = p->u.func.var_refs;
+        f->caller = rt->spare_inline_frames;
+        rt->spare_inline_frames = f;
+
+        if (unlikely(JS_IsException(ret_val)))
+            goto exception;
+        if (is_tail_call)
+            goto done;
+        for(i = -call_extra; i < call_argc; i++)
+            JS_FreeValue(ctx, sp[i - call_argc]);
+        sp -= call_argc + call_extra;
+        *sp++ = ret_val;
+        goto restart;
+    }
     return ret_val;
 }
 
@@ -21426,6 +21563,7 @@ static JSAsyncFunctionState *async_func_init(JSContext *ctx,
 
     sf = &s->frame;
     sf->js_mode = b->js_mode | JS_MODE_ASYNC;
+    sf->is_inline = FALSE;
     sf->cur_pc = b->byte_code_buf;
     sf->arg_buf = (JSValue *)(s + 1);
     sf->cur_func = JS_DupValue(ctx, func_obj);
